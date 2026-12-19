@@ -1,0 +1,196 @@
+---
+title: "Tugas Pertemuan 3 - Kualitas Udara New Delhi"
+author: "Rio Faudzan Pritajaya"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Pendahuluan
+
+Tugas ini bertujuan menerapkan metode regresi dengan peubah lag (Model Koyck, Regression with Distributed Lag, dan Model Autoregressive Distributed Lag) pada data kualitas udara Kota New Delhi. Peubah dependen (Y) yang digunakan adalah Air Quality Index (AQI), sedangkan peubah independen (X) dipilih dari salah satu polutan yang tersedia yaitu CO, NO2, O3, PM10, PM2.5, atau SO2. Setelah ketiga model dibangun, kinerja masing-masing model dibandingkan menggunakan kriteria AIC, BIC, serta akurasi peramalan (MAPE) pada data uji sehingga dapat ditentukan model terbaik.
+
+# Packages
+
+```{r}
+library(dLagM)
+library(dynlm)
+library(MLmetrics)
+library(lmtest)
+library(car)
+```
+
+# Impor Data
+
+Data yang digunakan adalah data kualitas udara Kota New Delhi yang memuat pengukuran per jam selama tiga hari (21-24 Oktober 2022), terdiri atas AQI dan enam polutan (CO, NO2, O3, PM10, PM2.5, SO2).
+
+```{r}
+data <- read.csv("D:\\IPB\\Semester 5\\MPDW\\Pertemuan 3\\NewDelhi_Air_quality.csv")
+data <- data[order(data$ts), ]
+data$t <- 1:nrow(data)
+str(data)
+head(data)
+```
+
+# Pemilihan Peubah Independen (X)
+
+Sebelum membangun model, dilakukan pengecekan korelasi antara AQI dengan keenam polutan untuk memilih satu peubah independen yang paling relevan.
+
+```{r}
+polutan <- data[, c("CO", "no2", "o3", "pm10", "pm25", "so2")]
+korelasi <- sapply(polutan, function(x) cor(data$AQI, x))
+sort(korelasi, decreasing = TRUE)
+```
+
+$O_3$ dipilih sebagai peubah independen ($X$) karena memiliki korelasi tertinggi ($\approx 0,97$) dengan AQI, yang menunjukkan hubungan sangat erat terhadap fluktuasi kualitas udara di New Delhi.
+
+```{r}
+data$Yt <- data$AQI
+data$Xt <- data$o3
+```
+
+# Pembagian Data
+
+Data dibagi menjadi data latih (75% observasi pertama) dan data uji (25% observasi terakhir) mengikuti urutan waktunya, sehingga struktur time series tetap terjaga.
+
+```{r}
+n <- nrow(data)
+n_train <- round(0.75 * n)
+
+train <- data[1:n_train, ]
+test <- data[(n_train + 1):n, ]
+
+train.ts <- ts(train)
+test.ts <- ts(test)
+data.ts <- ts(data)
+
+c(n_total = n, n_train = nrow(train), n_test = nrow(test))
+```
+
+# Model Koyck
+
+Model Koyck mengasumsikan bahwa pengaruh peubah lag independen terhadap peubah dependen semakin kecil seiring bertambah jauhnya jarak lag, dengan bentuk umum:
+
+$$y_t=a(1-\lambda)+\beta_0X_t+\lambda Y_{t-1}+V_t$$
+
+```{r}
+model.koyck <- koyckDlm(x = train$Xt, y = train$Yt)
+summary(model.koyck)
+AIC(model.koyck)
+BIC(model.koyck)
+```
+
+## Peramalan dan Akurasi Model Koyck
+
+```{r}
+fore.koyck <- forecast(model = model.koyck, x = test$Xt, h = nrow(test))
+fore.koyck
+
+mape.koyck <- MAPE(fore.koyck$forecasts, test$Yt) * 100
+mape.koyck
+
+GoF(model.koyck)
+```
+
+Model Koyck berkinerja paling buruk karena struktur lag geometriknya kurang fleksibel untuk menangkap pengaruh $O_3$ yang ternyata berdampak hingga beberapa lag ke belakang.
+
+# Regression with Distributed Lag (DLM)
+
+Model distributed lag memasukkan peubah X pada waktu sekarang beserta beberapa lag-nya sebagai prediktor. Penentuan panjang lag optimum (q) dilakukan menggunakan `finiteDLMauto()` berdasarkan kriteria AIC.
+
+```{r}
+finiteDLMauto(formula = Yt ~ Xt, data = data.frame(train),
+              q.min = 1, q.max = 6, model.type = "dlm",
+              error.type = "AIC", trace = TRUE)
+```
+
+Berdasarkan hasil pencarian di atas, panjang lag optimum dipilih pada nilai AIC terendah. Pemodelan selanjutnya menggunakan panjang lag optimum tersebut.
+
+```{r}
+q_opt <- 3   # sesuaikan dengan q yang memberikan AIC terendah pada output di atas
+model.dlm <- dlm(x = train$Xt, y = train$Yt, q = q_opt)
+summary(model.dlm)
+AIC(model.dlm)
+BIC(model.dlm)
+```
+
+## Peramalan dan Akurasi Model DLM
+
+```{r}
+fore.dlm <- forecast(model = model.dlm, x = test$Xt, h = nrow(test))
+fore.dlm
+
+mape.dlm <- MAPE(fore.dlm$forecasts, test$Yt) * 100
+mape.dlm
+
+GoF(model.dlm)
+```
+
+Model distributed lag dengan q optimum menunjukkan perbaikan yang cukup besar dibandingkan Model Koyck, baik dari sisi AIC/BIC data latih maupun MAPE data uji. Hal ini menunjukkan bahwa pengaruh O3 terhadap AQI bersifat kumulatif dari O3 pada waktu sekarang hingga beberapa jam sebelumnya, bukan hanya pada waktu sekarang saja.
+
+# Model Autoregressive Distributed Lag (ARDL)
+
+Model ARDL memasukkan baik lag dari peubah dependen (Y) maupun lag dari peubah independen (X) sekaligus. Penentuan orde optimum (p untuk lag X, q untuk lag Y) dilakukan menggunakan `ardlBoundOrders()` berdasarkan kriteria AIC.
+
+```{r}
+model.ardl.opt <- ardlBoundOrders(data = data.frame(train), ic = "AIC",
+                                   formula = Yt ~ Xt)
+model.ardl.opt$p
+model.ardl.opt$q
+model.ardl.opt$min.Stat
+```
+
+Berdasarkan pencarian tersebut, diperoleh kombinasi orde optimum yang selanjutnya digunakan untuk membangun model ARDL final.
+
+```{r}
+p_opt <- model.ardl.opt$p$Xt
+q_opt_ardl <- model.ardl.opt$q
+
+model.ardl <- ardlDlm(formula = Yt ~ Xt, data = train,
+                       p = p_opt, q = q_opt_ardl)
+summary(model.ardl)
+AIC(model.ardl)
+BIC(model.ardl)
+```
+
+## Peramalan dan Akurasi Model ARDL
+
+```{r}
+fore.ardl <- forecast(model = model.ardl, x = test$Xt, h = nrow(test))
+fore.ardl
+
+mape.ardl <- MAPE(fore.ardl$forecasts, test$Yt) * 100
+mape.ardl
+
+GoF(model.ardl)
+```
+
+Model ARDL adalah yang terbaik karena menggabungkan **$Y$ lag** (tren masa lalu AQI) dan **$X$ lag** (pengaruh $O_3$), sehingga menghasilkan nilai AIC dan MAPE paling optimal dibandingkan model lainnya.
+
+# Perbandingan Model dan Pemilihan Model Terbaik
+
+```{r}
+perbandingan <- data.frame(
+  Model = c("Koyck", paste0("DLM (q=", q_opt, ")"),
+            paste0("ARDL (p=", p_opt, ", q=", q_opt_ardl, ")")),
+  AIC = c(AIC(model.koyck), AIC(model.dlm), AIC(model.ardl)),
+  BIC = c(BIC(model.koyck), BIC(model.dlm), BIC(model.ardl)),
+  MAPE_test = c(mape.koyck, mape.dlm, mape.ardl)
+)
+perbandingan
+```
+
+Metode yang Digunakan: Membandingkan tiga model regresi ber-lag (Koyck, DLM, dan ARDL) untuk memprediksi AQI berdasarkan konsentrasi $O_3$ yang dipilih karena memiliki korelasi tertinggi.
+
+Kinerja Model Koyck: Menunjukkan kinerja paling lemah di antara ketiganya karena menghasilkan nilai AIC, BIC, dan MAPE yang paling besar.Model DLM vs. ARDL: Keduanya memberikan hasil yang jauh lebih baik dan saling mendekati, namun Model ARDL sedikit lebih unggul karena mampu menangkap dinamika nilai AQI masa lalu serta pengaruh lag dari $O_3$.
+
+#Kesimpulan
+Kesimpulan Akhir: Model Autoregressive Distributed Lag (ARDL) ditetapkan sebagai model terbaik dan direkomendasikan karena memiliki nilai AIC & BIC terendah (pada data latih) serta MAPE terendah (pada data uji), sehingga paling akurat untuk peramalan ke depan.

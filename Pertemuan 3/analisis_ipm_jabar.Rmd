@@ -1,0 +1,141 @@
+---
+title: "Analisis Regresi dan Penanganan Autokorelasi pada Data IPM Jawa Barat"
+author: "Rio Faudzan Pritajaya"
+date: "2 September 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: cosmo
+---
+
+```{r setup}
+install.packages("https://cran.r-project.org/src/contrib/Archive/orcutt/orcutt_2.1.tar.gz", repos = NULL, type = "source")
+```
+
+# Pendahuluan
+
+Indeks Pembangunan Manusia (IPM) Provinsi Jawa Barat menunjukkan tren peningkatan dari tahun ke tahun. Karena data ini bersifat runtun waktu (time series), terdapat kemungkinan pelanggaran asumsi non-autokorelasi pada model regresi linear sederhana. Laporan ini menyajikan proses pemodelan regresi awal, pendeteksian autokorelasi melalui uji Durbin-Watson, serta penanganannya menggunakan metode Hildreth-Lu.
+
+# Memuat Library
+
+Package `lmtest` digunakan untuk melakukan uji Durbin-Watson.
+
+```{r}
+library(lmtest)
+library(orcutt)q
+```
+
+# Menyiapkan Data
+
+Data yang digunakan adalah nilai IPM Jawa Barat selama 12 periode pengamatan (2010-2021), dengan variabel `X` sebagai indeks waktu dan `Y` sebagai nilai IPM.
+
+```{r}
+tahun <- 1:12
+ipm <- c(66.98, 67.33, 68.25, 68.80, 69.50, 70.05,
+         70.40, 70.66, 71.30, 71.70, 72.09, 72.45)
+
+data_ipm <- data.frame(X = tahun, Y = ipm)
+data_ipm
+```
+
+# Pemodelan Regresi Linear Sederhana Awal (OLS)
+
+Model regresi awal dibentuk menggunakan metode Ordinary Least Squares (OLS) dengan `Y` sebagai variabel terikat dan `X` sebagai variabel bebas.
+
+```{r model-ols}
+model <- lm(Y ~ X, data = data_ipm)
+summary(model)
+```
+
+Berdasarkan ringkasan model, dapat dilihat nilai koefisien intersep dan slope beserta signifikansinya, yang menjadi dasar untuk pemeriksaan asumsi selanjutnya.
+
+# Deteksi Autokorelasi dengan Uji Durbin-Watson
+
+Uji Durbin-Watson digunakan untuk mendeteksi ada tidaknya autokorelasi pada residual model. Hipotesis yang diuji adalah $H_0$: tidak ada autokorelasi positif, melawan $H_1$: terdapat autokorelasi positif.
+
+```{r dw-awal}
+dw_awal <- dwtest(model)
+dw_awal
+```
+
+# Penanganan Autokorelasi dengan Metode Hildreth-Lu
+
+Metode Hildreth-Lu menangani autokorelasi dengan melakukan transformasi data berdasarkan nilai koefisien autokorelasi ($\rho$) yang meminimumkan Sum of Squared Errors (SSE), melalui pendekatan grid search.
+
+## Fungsi Transformasi Hildreth-Lu
+
+```{r fungsi-hl}
+hildreth.lu <- function(rho, model) {
+  x <- model.matrix(model)[, -1]
+  y <- model.response(model.frame(model))
+  n <- length(y)
+  t <- 2:n
+  y_t <- y[t] - rho * y[t - 1]
+  x_t <- x[t] - rho * x[t - 1]
+  return(lm(y_t ~ x_t))
+}
+```
+
+## Grid Search Nilai Rho Optimum
+
+Pencarian nilai $\rho$ dilakukan pada rentang 0.01 sampai 0.99 dengan interval 0.01. Nilai $\rho$ optimum dipilih berdasarkan SSE terkecil.
+
+```{r}
+rho_seq <- seq(0.01, 0.99, by = 0.01)
+sse_val <- sapply(rho_seq, function(r) deviance(hildreth.lu(r, model)))
+tab_hl <- data.frame(rho = rho_seq, SSE = sse_val)
+
+opt_rho <- tab_hl$rho[which.min(tab_hl$SSE)]
+cat("Nilai rho optimum terpilih:", opt_rho, "\n")
+```
+
+```{r plot-sse}
+plot(tab_hl$rho, tab_hl$SSE, type = "l", col = "blue", lwd = 2,
+     xlab = expression(rho), ylab = "SSE",
+     main = "Grafik SSE terhadap Nilai Rho")
+abline(v = opt_rho, col = "red", lty = 2)
+```
+
+Nilai $\rho$ optimum yang diperoleh adalah **`r opt_rho`**, yang selanjutnya digunakan untuk membentuk model transformasi akhir.
+
+## Model Akhir Setelah Transformasi Hildreth-Lu
+
+```{r model-hl}
+model_hl <- hildreth.lu(opt_rho, model)
+summary(model_hl)
+```
+
+# Uji Durbin-Watson Setelah Penanganan
+
+Uji Durbin-Watson kembali dilakukan pada model hasil transformasi untuk memastikan masalah autokorelasi telah teratasi.
+
+```{r dw-akhir}
+dw_akhir <- dwtest(model_hl)
+dw_akhir
+```
+
+Setelah dilakukan transformasi Hildreth-Lu, nilai statistik Durbin-Watson berubah menjadi `r round(dw_akhir$statistic, 4)` dengan p-value `r signif(dw_akhir$p.value, 4)`. Hal ini mengindikasikan bahwa `r ifelse(dw_akhir$p.value < 0.05, "masalah autokorelasi masih belum sepenuhnya teratasi.", "masalah autokorelasi pada model telah berhasil diatasi.")`
+
+# Mengembalikan Koefisien ke Bentuk Persamaan Asli
+
+Koefisien hasil model transformasi dikembalikan ke bentuk persamaan regresi Y terhadap X yang asli, dengan intersep dibagi oleh $(1 - \rho)$.
+
+```{r koefisien-asli}
+b0_asli <- coef(model_hl)[1] / (1 - opt_rho)
+b1_asli <- coef(model_hl)[2]
+
+cat("=======================================================\n")
+cat("PERSAMAAN REGRESI AKHIR (setelah dikembalikan ke bentuk asli):\n")
+cat(sprintf("Y = %.4f + %.4f * X\n", b0_asli, b1_asli))
+cat("=======================================================\n")
+```
+
+# Kesimpulan
+
+Berdasarkan hasil analisis, model regresi OLS awal antara IPM (Y) dan waktu (X) menunjukkan indikasi autokorelasi berdasarkan uji Durbin-Watson. Penanganan dengan metode Hildreth-Lu menghasilkan nilai $\rho$ optimum sebesar `r opt_rho`, yang kemudian digunakan untuk membentuk model transformasi. Setelah transformasi, persamaan regresi akhir yang diperoleh adalah:
+
+$$\hat{Y} = `r round(b0_asli, 4)` + `r round(b1_asli, 4)` X$$
+
+Persamaan ini merepresentasikan hubungan antara waktu dan nilai IPM Jawa Barat setelah masalah autokorelasi ditangani.

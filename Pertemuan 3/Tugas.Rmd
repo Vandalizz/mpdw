@@ -1,0 +1,98 @@
+---
+title: "MPDW IPM Jawa barat 2010-2021"
+author: "Rio Faudzan Pritajaya"
+date: "2026-09-02"
+output: html_document
+---
+```{r}
+install.packages("orcutt")
+library(lmtest)
+```
+
+
+# 1. Menyiapkan Data
+```{r}
+tahun <- 1:12
+ipm <- c(66.98, 67.33, 68.25, 68.80, 69.50, 70.05, 
+         70.40, 70.66, 71.30, 71.70, 72.09, 72.45)
+```
+
+# Membuat dataframe
+```{r}
+data_ipm <- data.frame(X = tahun, Y = ipm)
+```
+
+# 2. Pemodelan Regresi Linear Sederhana
+```{r}
+model <- lm(Y ~ X, data = data_ipm)
+summary(model)
+
+```
+
+
+# 3. Deteksi Autokorelasi (Uji Durbin-Watson)
+```{r}
+dwtest(model)
+```
+
+# 4. Penanganan Autokorelasi: Metode Cochrane-Orcutt
+```{r}
+model_co <- cochrane.orcutt(model)
+summary(model_co)
+```
+
+
+
+# 5. Penanganan Autokorelasi: Metode Hildreth-Lu
+# Membuat fungsi grid search untuk mencari nilai rho (p) yang meminimumkan SSE
+```{r}
+hildreth.lu <- function(rho, model) {
+  x <- model.matrix(model)[, -1]
+  y <- model.response(model.frame(model))
+  n <- length(y)
+  t <- 2:n
+  y_t <- y[t] - rho * y[t - 1]
+  x_t <- x[t] - rho * x[t - 1]
+  return(lm(y_t ~ x_t))
+}
+```
+
+
+
+# Mencari nilai rho dari 0.01 sampai 0.99 dengan selang 0.01
+```{r}
+rho_seq <- seq(0.01, 0.99, by = 0.01)
+sse_val <- sapply(rho_seq, function(r) deviance(hildreth.lu(r, model)))
+tab_hl <- data.frame(rho = rho_seq, SSE = sse_val)
+```
+
+
+
+# Menampilkan nilai rho optimum (SSE terkecil)
+```{r}
+opt_rho <- tab_hl$rho[which.min(tab_hl$SSE)]
+cat("Nilai rho optimum:", opt_rho, "\n")
+```
+
+
+
+# Model akhir dengan Hildreth-Lu menggunakan rho optimum
+```{r}
+model_hl <- hildreth.lu(opt_rho, model)
+summary(model_hl)
+```
+
+# Uji Durbin-Watson setelah penanganan Hildreth-Lu
+```{r}
+dwtest(model_hl)
+```
+
+# Mengembalikan koefisien ke bentuk persamaan awal Y terhadap X
+```{r}
+b0_asli <- coef(model_hl)[1] / (1 - opt_rho)
+b1_asli <- coef(model_hl)[2]
+cat("Persamaan akhir: Y =", b0_asli, "+", b1_asli, "* X")
+```
+
+
+
