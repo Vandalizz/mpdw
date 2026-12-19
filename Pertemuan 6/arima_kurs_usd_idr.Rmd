@@ -1,0 +1,300 @@
+---
+title: "Pemodelan ARIMA pada Kurs USD/IDR"
+subtitle: "Praktikum MPDW"
+author: "Rio Faudzan Pritajaya M0401241116"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center", fig.width = 9, fig.height = 4)
+```
+
+# Package
+
+```{r}
+# install.packages(c("readxl","forecast","tseries","TSA","MASS","lmtest","FinTS","ggplot2"))
+library(readxl)
+library(forecast)
+library(tseries)
+library(TSA)    
+library(MASS)    
+library(lmtest)  
+library(FinTS)    
+library(ggplot2)
+```
+
+# 0. Data dan Pembagian Data Latih-Uji
+
+Data: kurs USD terhadap IDR (harga penutupan/*Close*) .
+Rentang waktunya 25 Agustus 2024 sampai 25 Agustus 2026
+
+```{r data}
+d <- read_excel("kurs_usd_idr.xlsx")
+d$Tanggal <- as.Date(d$Tanggal)
+y <- d$Close
+n <- length(y)
+cat("Jumlah amatan:", n, "\nPeriode:", format(min(d$Tanggal)), "s.d.", format(max(d$Tanggal)), "\n")
+head(d)
+```
+
+Pembagian dilakukan berurutan (tanpa diacak): 80% data latih dan 20% data uji.
+
+```{r split}
+k     <- round(n * 0.8)
+train <- y[1:k]
+test  <- y[(k + 1):n]
+d_tr  <- d$Tanggal[1:k]
+d_te  <- d$Tanggal[(k + 1):n]
+cat("Data latih:", length(train), "| Data uji:", length(test), "\n")
+
+ggplot() +
+  geom_line(aes(d_tr, train, colour = "Latih")) +
+  geom_line(aes(d_te, test,  colour = "Uji")) +
+  labs(title = "Kurs USD/IDR: data latih dan data uji", x = "Tanggal", y = "IDR per USD", colour = "") +
+  theme_minimal()
+```
+
+# 1. Uji Kestasioneran Data Latih
+
+## 1.1 Stasioner dalam rataan (plot, ACF, ADF)
+
+```{r stas-rataan}
+plot(d_tr, train, type = "l", main = "Plot data latih", xlab = "Tanggal", ylab = "Close")
+acf(train, lag.max = 30, main = "ACF data latih")
+adf.test(train)
+```
+
+H0: data tidak stasioner. Jika p-value > 0,05 maka H0 tidak ditolak, sehingga data **belum stasioner dalam rataan**. ACF yang meluruh lambat (*tails off slowly*) mendukung kesimpulan ini.
+
+## 1.2 Stasioner dalam ragam (Box-Cox)
+
+Data dibagi rata-rata data latih supaya skala stabil (tidak mengubah nilai $\lambda$ optimum).
+
+```{r boxcox}
+sc <- mean(train)
+bc <- boxcox(lm((train / sc) ~ 1), lambda = seq(-3, 25, by = 0.01))
+
+lambda <- bc$x[which.max(bc$y)]
+ci     <- bc$x[bc$y >= max(bc$y) - 0.5 * qchisq(0.95, 1)]
+cat("Lambda optimum :", round(lambda, 2), "\n")
+cat("Selang 95%     : [", round(min(ci), 2), ";", round(max(ci), 2), "]\n")
+cat("Mengandung 1?  :", min(ci) <= 1 & max(ci) >= 1, "\n")
+```
+
+Jika selang kepercayaan **tidak** mengandung angka 1, data belum stasioner dalam ragam sehingga perlu ditransformasi.
+
+# 2. Penanganan Ketidakstasioneran
+
+## 2.1 Transformasi Box-Cox (ragam)
+
+$$Z_t = \frac{(Y_t/\bar{Y}_{latih})^{\lambda} - 1}{\lambda}$$
+
+```{r transformasi}
+bc_tr   <- function(v) ((v / sc)^lambda - 1) / lambda
+ibc_tr  <- function(z) (lambda * z + 1)^(1 / lambda) * sc
+
+z_tr  <- bc_tr(train)
+z_all <- bc_tr(y)
+
+plot(z_tr, type = "l", main = "Data latih setelah transformasi Box-Cox", ylab = "Z")
+adf.test(z_tr)
+```
+
+## 2.2 Differencing (rataan)
+
+```{r differencing}
+dz <- diff(z_tr)
+plot(dz, type = "l", main = "Differencing ke-1 (d = 1)", ylab = "Delta Z")
+adf.test(dz)
+```
+
+Jika p-value < 0,05 maka data hasil differencing sudah **stasioner dalam rataan**, sehingga d = 1.
+
+# 3. Identifikasi Model Potensial (ACF, PACF, EACF)
+
+```{r acf-pacf, fig.height=4}
+par(mfrow = c(1, 2))
+acf(dz,  lag.max = 25, main = "ACF differencing ke-1")
+pacf(dz, lag.max = 25, main = "PACF differencing ke-1")
+par(mfrow = c(1, 1))
+```
+
+- ACF *cuts off* setelah lag 1, mengarah ke MA(1).
+- PACF signifikan sampai lag 2 (meluruh), mengarah ke AR(2) atau ARMA campuran.
+
+```{r eacf}
+eacf(dz, ar.max = 7, ma.max = 13)
+```
+
+Puncak segitiga bernilai `o` berada di sekitar AR(1), MA(0); tetangganya ARMA(1,1) dan ARMA(2,0). Model kandidat yang dibandingkan:
+ARIMA(0,1,1), (1,1,0), (2,1,0), (1,1,1), (0,1,2), (2,1,1), (1,1,2), dan (2,1,2).
+
+# 4. Pendugaan Parameter, Uji Signifikansi, dan AIC
+
+```{r kandidat}
+kand <- list(c(0,1,1), c(1,1,0), c(2,1,0), c(1,1,1),
+             c(0,1,2), c(2,1,1), c(1,1,2), c(2,1,2))
+
+fits <- lapply(kand, function(o) Arima(z_tr, order = o))
+names(fits) <- sapply(kand, function(o) paste0("ARIMA(", paste(o, collapse = ","), ")"))
+
+tabel <- do.call(rbind, lapply(names(fits), function(nm) {
+  f  <- fits[[nm]]
+  ct <- lmtest::coeftest(f)
+  data.frame(Model = nm,
+             Parameter = paste0(rownames(ct), "=", round(ct[, 1], 4),
+                                " (p=", round(ct[, 4], 3), ")", collapse = "; "),
+             Semua_signifikan = ifelse(all(ct[, 4] < 0.05), "Ya", "Tidak"),
+             AIC = round(f$aic, 2),
+             BIC = round(f$bic, 2))
+}))
+tabel
+```
+
+Uji hipotesis tiap parameter: H0: parameter = 0 (tolak jika p-value < 0,05). Model dipilih dari yang **semua parameternya signifikan** dengan **AIC terkecil**.
+
+```{r pilih}
+sig   <- tabel[tabel$Semua_signifikan == "Ya", ]
+best  <- sig$Model[which.min(sig$AIC)]
+model <- fits[[best]]
+cat("Model terpilih:", best, "| AIC =", round(model$aic, 2), "\n")
+lmtest::coeftest(model)
+```
+
+> Catatan: nilai AIC dari `forecast::Arima` dapat sedikit berbeda dengan software lain karena perbedaan metode penduga dan inisialisasi. Urutan perbandingan antar-model tetap dapat dipakai.
+
+# 5. Analisis Sisaan
+
+```{r sisaan-plot, fig.height=6}
+res <- as.numeric(residuals(model))
+
+par(mfrow = c(2, 2))
+qqnorm(res); qqline(res, col = "red")
+hist(res, breaks = 30, freq = FALSE, main = "Histogram sisaan", xlab = "Sisaan")
+curve(dnorm(x, mean(res), sd(res)), add = TRUE, col = "red")
+plot(res, type = "l", main = "Sisaan vs waktu", ylab = "Sisaan"); abline(h = 0, col = "red")
+acf(res, lag.max = 25, main = "ACF sisaan")
+par(mfrow = c(1, 1))
+```
+
+```{r sisaan-uji}
+npar <- length(model$coef)
+uji <- data.frame(
+  Asumsi = c("Normalitas", "Normalitas", "Normalitas",
+             "Tidak ada autokorelasi", "Tidak ada autokorelasi",
+             "Ragam homogen", "Nilai tengah = 0"),
+  Uji = c("Shapiro-Wilk", "Jarque-Bera", "Kolmogorov-Smirnov",
+          "Ljung-Box lag 10", "Ljung-Box lag 20",
+          "ARCH-LM lag 10", "t-test"),
+  p_value = c(shapiro.test(res)$p.value,
+              tseries::jarque.bera.test(res)$p.value,
+              ks.test(as.numeric(scale(res)), "pnorm")$p.value,
+              Box.test(res, lag = 10, type = "Ljung-Box", fitdf = npar)$p.value,
+              Box.test(res, lag = 20, type = "Ljung-Box", fitdf = npar)$p.value,
+              FinTS::ArchTest(res, lags = 10)$p.value,
+              t.test(res, mu = 0)$p.value)
+)
+uji$Keputusan <- ifelse(uji$p_value > 0.05, "H0 tidak ditolak (asumsi terpenuhi)", "H0 ditolak (asumsi tidak terpenuhi)")
+uji$p_value <- signif(uji$p_value, 3)
+uji
+```
+
+Interpretasi (isi sesuai hasil): pada data ini sisaan **tidak berautokorelasi** dan bernilai tengah nol, artinya struktur rataan sudah tertangkap model. Namun sisaan **tidak menyebar normal** (ekor berat) dan terdapat **efek ARCH** (ragam tidak homogen). Hal ini lazim pada data keuangan (*volatility clustering*); pengembangan lanjutan dapat memakai ARIMA-GARCH.
+
+# 6. Overfitting
+
+Model terpilih ditambah satu orde pada AR, MA, dan keduanya. Model tidak perlu diganti jika parameter tambahan tidak signifikan dan AIC tidak membaik.
+
+```{r overfit}
+o  <- as.numeric(strsplit(gsub("[^0-9,]", "", best), ",")[[1]])   # p, d, q model terpilih
+ov <- list(c(o[1] + 1, 1, o[3]), c(o[1], 1, o[3] + 1), c(o[1] + 1, 1, o[3] + 1))
+
+for (oo in ov) {
+  f <- Arima(z_tr, order = oo)
+  cat("\n=== ARIMA(", paste(oo, collapse = ","), ") | AIC =", round(f$aic, 2), "===\n")
+  print(lmtest::coeftest(f))
+}
+cat("\nAIC model terpilih", best, ":", round(model$aic, 2), "\n")
+```
+
+Jika parameter tambahan tidak signifikan dan AIC tidak lebih kecil, tidak ada indikasi *overfitting* dan model terpilih dipertahankan.
+
+# 7. Peramalan
+
+## 7.1 Peramalan pada data uji
+
+```{r forecast-uji}
+h  <- length(test)
+fc <- forecast(model, h = h, level = 95)
+
+f_mean <- ibc_tr(as.numeric(fc$mean))
+f_low  <- ibc_tr(as.numeric(fc$lower))
+f_up   <- ibc_tr(as.numeric(fc$upper))
+
+# ramalan satu-langkah (parameter tetap dari data latih, data baru masuk bertahap)
+ref    <- Arima(z_all, model = model)
+os1    <- ibc_tr(as.numeric(fitted(ref)))[(k + 1):n]
+
+ggplot() +
+  geom_line(aes(tail(d_tr, 120), tail(train, 120), colour = "Latih")) +
+  geom_line(aes(d_te, test,   colour = "Aktual (uji)")) +
+  geom_ribbon(aes(d_te, ymin = f_low, ymax = f_up), fill = "red", alpha = 0.15) +
+  geom_line(aes(d_te, f_mean, colour = "Ramalan multi-langkah")) +
+  geom_line(aes(d_te, os1,    colour = "Ramalan satu-langkah")) +
+  labs(title = paste("Ramalan", best, "pada data uji"), x = "Tanggal", y = "IDR per USD", colour = "") +
+  theme_minimal()
+```
+
+```{r akurasi}
+met <- function(a, f) c(MAE = mean(abs(a - f)),
+                        RMSE = sqrt(mean((a - f)^2)),
+                        MAPE = mean(abs((a - f) / a)) * 100)
+naif <- rep(tail(train, 1), h)
+round(rbind("Multi-langkah"     = met(test, f_mean),
+            "Satu-langkah"      = met(test, os1),
+            "Pembanding (naif)" = met(test, naif)), 3)
+
+cat("Cakupan selang 95%:", round(mean(test >= f_low & test <= f_up) * 100, 1), "%\n")
+```
+
+> Ramalan multi-langkah dari model dengan d = 1 dan orde rendah cenderung mendatar. Jika pada periode uji kurs bergerak jauh dari level akhir data latih (model tanpa *drift*), ramalan multi-langkah akan jauh dari aktual dan cakupan selang rendah, sedangkan ramalan satu-langkah jauh lebih akurat. Bahas hal ini sesuai hasil yang kamu peroleh.
+
+## 7.2 Peramalan ke depan (model dilatih ulang pada seluruh data)
+
+```{r forecast-depan}
+H     <- 30
+final <- Arima(z_all, order = as.numeric(o))
+ff    <- forecast(final, h = H, level = 95)
+
+fdate <- seq(max(d$Tanggal) + 1, by = "day", length.out = H * 2)
+fdate <- fdate[!weekdays(fdate) %in% c("Saturday", "Sunday", "Sabtu", "Minggu")][1:H]
+
+hasil <- data.frame(Tanggal = fdate,
+                    Ramalan = ibc_tr(as.numeric(ff$mean)),
+                    Bawah95 = ibc_tr(as.numeric(ff$lower)),
+                    Atas95  = ibc_tr(as.numeric(ff$upper)))
+
+ggplot() +
+  geom_line(aes(tail(d$Tanggal, 100), tail(y, 100), colour = "Aktual")) +
+  geom_ribbon(data = hasil, aes(Tanggal, ymin = Bawah95, ymax = Atas95), fill = "red", alpha = 0.15) +
+  geom_line(data = hasil, aes(Tanggal, Ramalan, colour = "Ramalan")) +
+  labs(title = paste("Ramalan", H, "hari kerja ke depan"), x = "Tanggal", y = "IDR per USD", colour = "") +
+  theme_minimal()
+
+head(hasil, 10)
+```
+
+# 8. Kesimpulan
+
+1. Data latih tidak stasioner dalam rataan (ADF p > 0,05) maupun ragam (selang $\lambda$ tidak memuat 1). Setelah transformasi Box-Cox dan differencing ke-1, data stasioner.
+2. Model terbaik: **`r best`** (semua parameter signifikan dan AIC terkecil = `r round(model$aic, 2)`).
+3. Sisaan tidak berautokorelasi dan bernilai tengah nol, tetapi tidak normal dan ada heteroskedastisitas.
+4. Pengujian *overfitting* tidak memberi model yang lebih baik.
+5. Hasil peramalan dan evaluasinya disajikan pada bagian 7.
